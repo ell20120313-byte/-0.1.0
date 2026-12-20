@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Stranger Things · 手势字母灯墙</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#17100d;color:#fff1d6;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+#stage{position:fixed;inset:0;display:grid;place-items:center}
+canvas{display:block;width:100vw;height:100vh;object-fit:contain}
+#panel{position:fixed;z-index:3;left:50%;bottom:max(12px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(92vw,520px);padding:13px 15px 12px;border:1px solid rgba(255,220,170,.25);border-radius:16px;background:rgba(20,12,9,.82);box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px);text-align:center}
+#status{font-size:13px;line-height:1.45;margin-bottom:9px;color:#ffe2b2}
+button{border:0;border-radius:999px;padding:10px 22px;background:#e9b96d;color:#21130a;font-weight:700;font-size:14px}
+#typed{display:block;width:100%;margin-top:10px;padding:11px 13px;border-radius:10px;border:1px solid rgba(255,224,177,.3);background:rgba(0,0,0,.45);color:#fff1d6;font-size:17px;letter-spacing:3px;text-align:center;outline:none}
+#hint{font-size:11px;line-height:1.5;color:#d7c1a1;margin-top:8px}
+#video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="wall" width="900" height="1200"></canvas></div>
+<video id="video" playsinline muted></video>
+<div id="panel">
+  <div id="status">点击开始，允许使用摄像头</div>
+  <button id="start">开启摄像头</button>
+  <input id="typed" type="text" readonly placeholder="捏合字母后，内容会显示在这里" aria-label="手势输入内容">
+  <div id="hint">移动食指：圆圈光标跟随 · 食指和拇指捏合：输入字母<br>握拳：清空输入内容 · 双手张开：点亮整面字母墙</div>
+</div>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const canvas=document.querySelector("#wall"),ctx=canvas.getContext("2d");
+const video=document.querySelector("#video"),statusEl=document.querySelector("#status"),startBtn=document.querySelector("#start"),typedEl=document.querySelector("#typed");
+const W=900,H=1200,letters="ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+const palette=["#ff4b35","#ffd34e","#4fc8ff","#ff75bd","#9cff72","#b58aff","#ff9c45"];
+const pts=letters.map((ch,i)=>({ch,x:130+(i%8)*91,y:330+Math.floor(i/8)*142,color:palette[i%palette.length],level:0,litUntil:0}));
+let handLandmarker=null,stream=null,running=false,lastVideoTime=-1,handData=[],active=new Set(),allOn=0,cursorPos=null,prevPinch=[],prevFist=[];
+
+function roundedRect(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r)}
+function draw(){
+  const g=ctx.createLinearGradient(0,0,W,H);g.addColorStop(0,"#34231b");g.addColorStop(.55,"#211712");g.addColorStop(1,"#120d0b");ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  // 木质墙板和自然暗角
+  for(let x=0;x<W;x+=150){ctx.fillStyle="rgba(5,3,2,.10)";ctx.fillRect(x,0,3,H)}
+  for(let y=80;y<H;y+=170){ctx.fillStyle="rgba(210,145,85,.035)";ctx.fillRect(0,y,W,2)}
+  const vignette=ctx.createRadialGradient(W/2,H/2,180,W/2,H/2,760);vignette.addColorStop(0,"rgba(0,0,0,0)");vignette.addColorStop(1,"rgba(0,0,0,.62)");ctx.fillStyle=vignette;ctx.fillRect(0,0,W,H);
+  ctx.textAlign="center";ctx.textBaseline="middle";
+  ctx.font="bold 54px Georgia,serif";ctx.fillStyle="#d8c3a3";ctx.shadowColor="#000";ctx.shadowBlur=12;ctx.fillText("WELCOME TO HAWKINS",W/2,105);ctx.shadowBlur=0;
+  ctx.font="20px Georgia,serif";ctx.fillStyle="rgba(232,207,174,.72)";ctx.fillText("THE UPSIDE DOWN",W/2,151);
+  for(const p of pts){
+    const a=p.level;
+    // 灯线
+    ctx.strokeStyle="rgba(18,12,8,.95)";ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(p.x,p.y-65);ctx.lineTo(p.x,p.y-30);ctx.stroke();
+    // 彩色灯泡光晕
+    if(a>.015){ctx.save();ctx.globalAlpha=a;ctx.shadowColor=p.color;ctx.shadowBlur=45;ctx.fillStyle=p.color;ctx.beginPath();ctx.arc(p.x,p.y-25,19,0,Math.PI*2);ctx.fill();ctx.restore()}
+    ctx.fillStyle="#b7a58a";ctx.beginPath();ctx.arc(p.x,p.y-25,8,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle="#d9c7a8";ctx.font="bold 54px Georgia,serif";ctx.shadowColor=a?p.color:"#000";ctx.shadowBlur=a?22:5;ctx.fillText(p.ch,p.x,p.y+32);ctx.shadowBlur=0;
+    if(a>.02){ctx.fillStyle=p.color;ctx.globalAlpha=a*.95;ctx.font="bold 54px Georgia,serif";ctx.fillText(p.ch,p.x,p.y+32);ctx.globalAlpha=1}
+  }
+  if(cursorPos?.visible){
+    ctx.save();const r=cursorPos.pinch?19:15;
+    ctx.beginPath();ctx.arc(cursorPos.x,cursorPos.y,r,0,Math.PI*2);
+    ctx.strokeStyle=cursorPos.color;ctx.lineWidth=3;ctx.shadowColor=cursorPos.color;ctx.shadowBlur=20;ctx.stroke();
+    ctx.beginPath();ctx.arc(cursorPos.x,cursorPos.y,3,0,Math.PI*2);ctx.fillStyle="#fff8e8";ctx.fill();ctx.restore();
+  }
+  ctx.textAlign="center";ctx.font="16px Georgia,serif";ctx.fillStyle="rgba(230,205,174,.65)";ctx.fillText("FRIENDS DON'T LIE",W/2,1090);
+}
+function fingerExtended(lm,tip,pip,mcp){return lm[tip].y<lm[pip].y-.015}
+function closestLetter(x,y){let nearest=null,dist=1e9;for(const p of pts){const d=Math.hypot(p.x-x,p.y-y);if(d<dist){dist=d;nearest=p}}return {nearest,dist}}
+function updateHands(){
+ if(!handLandmarker||video.readyState<2)return;
+ if(video.currentTime!==lastVideoTime){
+  lastVideoTime=video.currentTime;
+  const result=handLandmarker.detectForVideo(video,performance.now());
+  handData=(result.landmarks||[]).map(lm=>{
+   const count=[fingerExtended(lm,8,6,5),fingerExtended(lm,12,10,9),fingerExtended(lm,16,14,13),fingerExtended(lm,20,18,17)].filter(Boolean).length;
+   const pinch=Math.hypot(lm[4].x-lm[8].x,lm[4].y-lm[8].y)<.055;
+   return {lm,count,pinch,fist:count===0&&!pinch};
+  });
+  const twoOpen=handData.length>=2&&handData.slice(0,2).every(h=>h.count>=3);
+  if(twoOpen){allOn=1;for(const p of pts)p.litUntil=performance.now()+500;statusEl.textContent="双手张开 · 彩色字母灯墙亮起"}
+  else{
+   allOn=0;cursorPos=null;
+   handData.forEach((hand,i)=>{
+    const lm=hand.lm,idx=lm[8],x=(1-idx.x)*W,y=idx.y*H;
+    const hit=closestLetter(x,y),near=hit.nearest&&hit.dist<100;
+    cursorPos={x,y,visible:true,pinch:hand.pinch,color:near?hit.nearest.color:"#fff0c8"};
+    if(hand.pinch&&!prevPinch[i]&&near){
+      hit.nearest.litUntil=performance.now()+500;
+      typedEl.value+=hit.nearest.ch;
+      statusEl.textContent=`已输入：${hit.nearest.ch}`;
+    }
+    if(hand.fist&&!prevFist[i]){typedEl.value="";statusEl.textContent="输入内容已清空"}
+    prevPinch[i]=hand.pinch;prevFist[i]=hand.fist;
+   });
+   if(!handData.length){cursorPos=null;prevPinch=[];prevFist=[];statusEl.textContent="把手放进摄像头画面里试试"}
+   else if(!handData.some(h=>h.pinch||h.fist))statusEl.textContent="移动食指瞄准字母，再捏合输入";
+  }
+ }
+}
+function loop(){if(!running)return;updateHands();const now=performance.now();for(const p of pts){const target=now<p.litUntil?1:0;const rate=target?12:3;p.level+=(target-p.level)*(1-Math.exp(-rate/60));}draw();requestAnimationFrame(loop)}
+async function start(){
+ try{
+  startBtn.disabled=true;statusEl.textContent="正在启动摄像头…";
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:1280,height:720},audio:false});
+  video.srcObject=stream;await video.play();
+  const vision=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  handLandmarker=await HandLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",delegate:"GPU"},runningMode:"VIDEO",numHands:2});
+  running=true;statusEl.textContent="摄像头已开启：移动食指瞄准字母";startBtn.textContent="摄像头已开启";loop();
+ }catch(e){console.error(e);statusEl.textContent="启动失败，请检查摄像头权限并使用 HTTPS 页面";startBtn.disabled=false}
+}
+startBtn.addEventListener("click",start);draw();
+</script>
+</body>
+</html>
